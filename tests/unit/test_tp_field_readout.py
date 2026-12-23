@@ -117,8 +117,9 @@ def test_vector_response_survives_without_geometric_vectors():
 
 
 @pytest.mark.parametrize("layer_norm", [False, True])
-def test_first_and_second_derivatives_match_finite_differences(layer_norm):
-    block = make_readout(layer_norm, "2x0e+2x1o")
+@pytest.mark.parametrize("readout_cls", [OneBodyTPMLPFieldReadout, OneBodyNoFeildTPMLPFieldReadout])
+def test_first_and_second_derivatives_match_finite_differences(layer_norm, readout_cls):
+    block = make_readout(layer_norm, "2x0e+2x1o", readout_cls=readout_cls)
     inputs = tuple(x.requires_grad_() for x in random_inputs(block, nodes=1))
 
     def fn(*args):
@@ -146,10 +147,11 @@ def test_scalar_selection_and_nonuniform_irreps(node_irreps):
 
 
 @pytest.mark.cueq
-def test_ir_mul_inputs_match_mul_ir_on_cpu():
-    reference = make_readout()
+@pytest.mark.parametrize("readout_cls", [OneBodyTPMLPFieldReadout, OneBodyNoFeildTPMLPFieldReadout])
+def test_ir_mul_inputs_match_mul_ir_on_cpu(readout_cls):
+    reference = make_readout(readout_cls=readout_cls)
     config = CuEquivarianceConfig(enabled=True, layout="ir_mul")
-    actual = make_readout(cueq=config)
+    actual = make_readout(cueq=config, readout_cls=readout_cls)
     actual.load_state_dict(reference.state_dict(), strict=False)
     inputs = random_inputs(reference)
     irreps = (
@@ -181,23 +183,52 @@ def test_layer_norm_defaults_off_and_rejects_single_channel_collapse():
         make_readout(layer_norm=True, node_irreps="1x0e+1x1o")
 
 
-def test_no_field_readout_ignores_field_and_keeps_charge_response():
+@pytest.mark.parametrize("layer_norm", [False, True])
+def test_no_field_readout_uses_only_final_multipoles_and_geometry(layer_norm):
     assert (
         field_readout_blocks["OneBodyNoFeildTPMLPFieldReadout"]
         is OneBodyNoFeildTPMLPFieldReadout
     )
-    block = make_readout(readout_cls=OneBodyNoFeildTPMLPFieldReadout)
-    node, field, initial, induced = random_inputs(block)
-    field.requires_grad_()
-    induced.requires_grad_()
-    reference = energy(block, (node, field, initial, induced))
-    changed_field = field.detach() * 7.0 + 3.0
-    torch.testing.assert_close(
-        energy(block, (node, changed_field, initial, induced)), reference
-    )
-    field_grad, charge_grad = torch.autograd.grad(
-        reference.sum(), (field, induced), allow_unused=True
-    )
-    assert field_grad is None
-    assert charge_grad is not None and charge_grad.abs().max().item() > 1e-10
+    block = make_readout(layer_norm, readout_cls=OneBodyNoFeildTPMLPFieldReadout)
+    inputs = tuple(x.requires_grad_() for x in random_inputs(block))
+    node, field, initial, final = inputs
+    reference = energy(block, inputs)
+    torch.testing.assert_close(energy(block, (node, -field, -initial, final)), reference)
+    dh, dv, dp0, dp = torch.autograd.grad(reference.sum(), inputs, allow_unused=True)
+    assert dv is None and dp0 is None
+    assert dh.abs().max() > 1e-10 and dp.abs().max() > 1e-10
     assert not any("linear_up_v" in name for name, _ in block.named_parameters())
+
+    zero = energy(block, (node, field, initial, torch.zeros_like(final)))
+    torch.testing.assert_close(zero, torch.zeros_like(zero), atol=1e-14, rtol=0)
+    torch.testing.assert_close(torch.autograd.grad(zero.sum(), node)[0], torch.zeros_like(node))
+
+
+def test_no_field_readout_has_separate_scalar_self_and_cross_terms():
+    block = make_readout(readout_cls=OneBodyNoFeildTPMLPFieldReadout)
+    node, field, initial, final = random_inputs(block)
+    p = block.linear_up_q(final)
+    h = block.linear_up_node(node)
+    features = torch.cat(
+        [p[:, :4], block.self_tp(p, p), block.cross_tp(h, p)], dim=-1
+    )
+    expected = block.mlp(features) - block.mlp(torch.zeros_like(features))
+    actual = energy(block, (node, field, initial, final))
+    torch.testing.assert_close(actual, expected.squeeze(-1))
+    rotation = -o3.rand_matrix()
+    rotated_node = node @ block.node_feats_irreps.D_from_matrix(rotation).T
+    rotated_final = final @ block.charges_irreps.D_from_matrix(rotation).T
+    rotated = energy(block, (rotated_node, field, initial, rotated_final))
+    torch.testing.assert_close(rotated, actual, atol=1e-8, rtol=1e-8)
+
+
+def test_no_field_dipole_self_energy_with_scalar_only_geometry():
+    block = make_readout(node_irreps="4x0e", readout_cls=OneBodyNoFeildTPMLPFieldReadout)
+    node, field, initial, final = random_inputs(block)
+    node.zero_()
+    for (_, ir), part in zip(block.charges_irreps, block.charges_irreps.slices()):
+        if ir.l == 0:
+            final[:, part] = 0
+    result = energy(block, (node, field, initial, final))
+    assert result.abs().max() > 1e-10
+    torch.testing.assert_close(energy(block, (node, field, initial, -final)), result)

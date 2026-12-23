@@ -206,7 +206,15 @@ def test_charge_spin_model_force_training_and_serialization():
         ],
     )
     batch = _build_model_batch(model)
+    projected_inputs = []
+    handle = model.local_electron_energy.linear_up_q.register_forward_pre_hook(
+        lambda module, args: projected_inputs.append(args[0].detach())
+    )
     reference = model(batch, training=True)
+    handle.remove()
+    torch.testing.assert_close(
+        projected_inputs[0], reference["spin_charge_density"].flatten(1)
+    )
     loss = reference["energy"].square().sum() + reference["forces"].square().sum()
     loss.backward()
     grads = [p.grad for p in model.parameters() if p.grad is not None]

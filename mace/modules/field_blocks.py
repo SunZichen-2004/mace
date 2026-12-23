@@ -1210,11 +1210,9 @@ class OneBodyTPMLPFieldReadout(PostScfReadout):
 
 @compile_mode("script")
 class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
-    """Read local electronic energy from charges and node features only.
+    """Read energy from final scalar multipoles, P x P and H x P invariants.
 
-    LayerNorm is optional and acts only on the invariant TP output. It is off
-    by default because the magnitude of the electronic response carries useful
-    information, which per-atom normalization can suppress.
+    The zero-multipole baseline removes any geometry-only energy contribution.
     """
 
     def _setup(
@@ -1232,14 +1230,12 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
         if layer_norm_eps <= 0:
             raise ValueError("layer_norm_eps must be positive")
 
-        # Every uvu path must have the output scalar block's multiplicity.
-        # Project to a common width even if the backbone's irreps have different
-        # multiplicities; retain its spatial irrep types.
+        # Preserve dipole self-contractions even for scalar-only node features.
         self.v_irreps = o3.Irreps(
-            [(channels, ir) for _, ir in self.node_feats_irreps.sort()[0].simplify()]
+            [(channels, ir) for _, ir in self.charges_irreps.sort()[0].simplify()]
         )
         invar_irreps = o3.Irreps(f"{channels}x0e")
-        self.linear_up_q = o3.Linear(self.charges_irreps, self.v_irreps, biases=True)
+        self.linear_up_q = o3.Linear(self.charges_irreps, self.v_irreps, biases=False)
         self.linear_up_node = o3.Linear(self.node_feats_irreps, self.v_irreps)
 
         layout_str = (
@@ -1247,8 +1243,6 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
             if self.cueq_config is not None and self.cueq_config.enabled
             else "mul_ir"
         )
-        # Keep all three embeddings and the TP in e3nn's mul_ir layout, avoiding
-        # a round trip back to the backend layout before the scalar readout.
         self._q_to_mul_ir = TransposeIrrepsLayoutWrapper(
             irreps=self.charges_irreps,
             source=layout_str,
@@ -1261,14 +1255,14 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
             target="mul_ir",
             cueq_config=self.cueq_config,
         )
+        instructions = instructions_for_sparse_tp(
+            self.v_irreps, self.v_irreps, invar_irreps
+        )
         self.self_tp = SparseUvuTensorProduct(
-            irreps_in1=self.v_irreps,
-            irreps_in2=self.v_irreps,
-            irreps_out=invar_irreps,
-            instructions=instructions_for_sparse_tp(
-                self.v_irreps, self.v_irreps, invar_irreps
-            ),
-            layout="mul_ir",
+            self.v_irreps, self.v_irreps, invar_irreps, instructions
+        )
+        self.cross_tp = SparseUvuTensorProduct(
+            self.v_irreps, self.v_irreps, invar_irreps, instructions
         )
         scalar_indices = [
             index
@@ -1282,11 +1276,11 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
             persistent=False,
         )
         self.tp_norm = (
-            torch.nn.LayerNorm(channels, eps=layer_norm_eps)
+            torch.nn.LayerNorm(channels, eps=layer_norm_eps, elementwise_affine=False)
             if layer_norm
             else torch.nn.Identity()
         )
-        self.mlp = RadialMLP([2 * channels, 128, 128, 128, 1])
+        self.mlp = RadialMLP([3 * channels, 128, 128, 128, 1])
 
     def forward(
         self,
@@ -1299,20 +1293,24 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
         charges_0: torch.Tensor,
         charges_induced: torch.Tensor,
     ) -> torch.Tensor:
-        q_in = charges_induced + charges_0
+        # PolarMACE passes the full constrained final state as charges_induced.
+        q_in = charges_induced
         node_in = node_feats
         if self._q_to_mul_ir is not None:
             q_in = self._q_to_mul_ir(q_in)
         if self._node_to_mul_ir is not None:
             node_in = self._node_to_mul_ir(node_in)
 
-        mixed_feats = self.linear_up_q(q_in) + self.linear_up_node(node_in)
-        # Compute only 0e outputs: no full equivariant TP or channel-pair tensor
-        # is materialized just to discard its non-scalar components.
-        tp_invariants = self.tp_norm(self.self_tp(mixed_feats, mixed_feats))
-        scalar_feats = mixed_feats.index_select(-1, self._scalar_indices)
-        invar_feats = torch.cat([tp_invariants, scalar_feats], dim=-1)
-        return self.mlp(invar_feats).squeeze(-1)
+        p = self.linear_up_q(q_in)
+        h = self.linear_up_node(node_in)
+        scalars = p.index_select(-1, self._scalar_indices)
+        pp = self.tp_norm(self.self_tp(p, p))
+        hp = self.tp_norm(self.cross_tp(h, p))
+        features = torch.cat([scalars, pp, hp], dim=-1)
+        # Evaluate the biased MLP at zero in the same pass to enforce E(h, 0) = 0.
+        baseline = features.new_zeros((1, features.shape[1]))
+        energies = self.mlp(torch.cat([features, baseline], dim=0)).squeeze(-1)
+        return energies[:-1] - energies[-1]
 
 
 # Registries used by config files that pass strings
