@@ -1210,10 +1210,7 @@ class OneBodyTPMLPFieldReadout(PostScfReadout):
 
 @compile_mode("script")
 class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
-    """Read energy from final scalar multipoles, P x P and H x P invariants.
-
-    The zero-multipole baseline removes any geometry-only energy contribution.
-    """
+    """Read energy from final scalar multipoles, P x P and H x P invariants."""
 
     def _setup(
         self,
@@ -1307,10 +1304,7 @@ class OneBodyNoFeildTPMLPFieldReadout(PostScfReadout):
         pp = self.tp_norm(self.self_tp(p, p))
         hp = self.tp_norm(self.cross_tp(h, p))
         features = torch.cat([scalars, pp, hp], dim=-1)
-        # Evaluate the biased MLP at zero in the same pass to enforce E(h, 0) = 0.
-        baseline = features.new_zeros((1, features.shape[1]))
-        energies = self.mlp(torch.cat([features, baseline], dim=0)).squeeze(-1)
-        return energies[:-1] - energies[-1]
+        return self.mlp(features).squeeze(-1)
 
 
 # Registries used by config files that pass strings

@@ -200,7 +200,8 @@ def test_no_field_readout_uses_only_final_multipoles_and_geometry(layer_norm):
     assert not any("linear_up_v" in name for name, _ in block.named_parameters())
 
     zero = energy(block, (node, field, initial, torch.zeros_like(final)))
-    torch.testing.assert_close(zero, torch.zeros_like(zero), atol=1e-14, rtol=0)
+    features = node.new_zeros((node.shape[0], block.mlp.hs[0]))
+    torch.testing.assert_close(zero, block.mlp(features).squeeze(-1))
     torch.testing.assert_close(torch.autograd.grad(zero.sum(), node)[0], torch.zeros_like(node))
 
 
@@ -212,7 +213,7 @@ def test_no_field_readout_has_separate_scalar_self_and_cross_terms():
     features = torch.cat(
         [p[:, :4], block.self_tp(p, p), block.cross_tp(h, p)], dim=-1
     )
-    expected = block.mlp(features) - block.mlp(torch.zeros_like(features))
+    expected = block.mlp(features)
     actual = energy(block, (node, field, initial, final))
     torch.testing.assert_close(actual, expected.squeeze(-1))
     rotation = -o3.rand_matrix()
@@ -230,5 +231,6 @@ def test_no_field_dipole_self_energy_with_scalar_only_geometry():
         if ir.l == 0:
             final[:, part] = 0
     result = energy(block, (node, field, initial, final))
-    assert result.abs().max() > 1e-10
+    zero = energy(block, (node, field, initial, torch.zeros_like(final)))
+    assert (result - zero).abs().max() > 1e-10
     torch.testing.assert_close(energy(block, (node, field, initial, -final)), result)
