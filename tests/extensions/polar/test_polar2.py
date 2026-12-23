@@ -21,10 +21,18 @@ def test_dual_response_matches_field_finite_difference_and_backpropagates():
             "charge_spin",
         ],
     )
-    model.compute_dipole_from_electric_field = True
-    model.compute_spin_multipoles = True
     model.recompute_field_after_scf = True
     batch = _build_model_batch(model)
+    model.compute_dipole_from_electric_field = False
+    model.compute_spin_multipoles = False
+    objective = POLAR2Loss(forces_weight=0, MM_forces_weight=0, polarizability_weight=0)
+    kwargs = objective.forward_kwargs(None, {"training": True})
+    response = model(copy.deepcopy(batch), **kwargs)
+    assert response["polar2_alpha_field"] is None
+    for key in ("dipole", "total_dipole_from_electric_field", "spin_dipole"):
+        assert response[key].requires_grad
+    model.compute_dipole_from_electric_field = True
+    model.compute_spin_multipoles = True
     out = model(
         copy.deepcopy(batch),
         training=True,
@@ -91,10 +99,14 @@ def test_masks_dual_branches_and_normalization():
     loss = POLAR2Loss(energy_weight=10, dipole_weight=1)
     parts = loss.weighted_components(b, p)
     torch.testing.assert_close(parts["energy"], torch.tensor(15.0))
-    torch.testing.assert_close(parts["dipole"], torch.tensor(2.5))
+    torch.testing.assert_close(parts["dipole"], torch.tensor(1.5 * 3**0.5))
     assert all(torch.isfinite(v) for v in parts.values())
     sum(parts.values()).backward()
     assert torch.isfinite(p["energy"].grad).all()
+    b.dipole_weight[0, 1] = 0
+    with pytest.raises(ValueError, match="shared by xyz"):
+        loss(b, p)
+    b.dipole_weight[0, 1] = 1
     p["total_dipole_from_electric_field"] = None
     with pytest.raises(ValueError, match="Missing active"):
         loss(b, p)

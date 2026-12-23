@@ -96,3 +96,43 @@ def test_streaming_exact_loss_and_metrics_are_batch_partition_independent():
     assert a[1]['num_configs']==7
     assert a[1]['mae_e_per_atom']==2
     assert a[0]==pytest.approx(10*2+10*20)
+
+
+def test_molecular_dipoles_match_across_microbatches_and_validation():
+    loss = POLAR2Loss(energy_weight=0, forces_weight=0, dipole_weight=2, spin_dipole_weight=3)
+    metrics = Polar2Metrics(loss, "cpu")
+    counts = loss.component_counts(batch_for_metrics(3), ddp=False)
+    assert counts["dipole"] == counts["spin_dipole"] == 3
+    totals = {"dipole": 0, "spin_dipole": 0}
+    for size in (2, 1):
+        batch = batch_for_metrics(size)
+        pred = {"energy": torch.zeros(size, requires_grad=True)}
+        if size == 2:
+            batch.ptr = torch.tensor([0, 1, 10])
+            batch.weight[1] = 0.5
+            batch.dipole_weight = torch.ones(2, 3)
+            batch.spin_dipole_weight[1] = 2
+            batch.spin_dipole[0] = float("nan")
+            pred.update(
+                dipole=torch.tensor([[3., 4., 0.], [3., 4., 0.]], requires_grad=True),
+                total_dipole_from_electric_field=torch.tensor(
+                    [[0., 0., -2.], [0., 0., 0.]], requires_grad=True
+                ),
+                spin_dipole=torch.tensor([[1.e6, 0., 0.], [0., 5., 12.]], requires_grad=True),
+            )
+        parts = loss.weighted_components(batch, pred, ddp=False, global_counts=counts)
+        for name in totals:
+            totals[name] += parts[name].item()
+        sum(parts.values()).backward()
+        if size == 2:
+            for key in ("dipole", "total_dipole_from_electric_field", "spin_dipole"):
+                assert torch.isfinite(pred[key].grad).all()
+                assert pred[key].grad.abs().sum() > 0
+            assert pred["spin_dipole"].grad[0].count_nonzero() == 0
+            assert pred["total_dipole_from_electric_field"].grad[1].count_nonzero() == 0
+        metrics.update(batch, pred)
+    assert totals["dipole"] == pytest.approx((5 + 2 + 0.5 * 5) / 3)
+    assert totals["spin_dipole"] == pytest.approx(13)
+    _, aux = metrics.compute()
+    for name, value in totals.items():
+        assert aux["loss_" + name] == pytest.approx(value)

@@ -1,13 +1,27 @@
 """Masked POLAR-2 objective, with independently supervised dipole responses.
 
-Energy: L1 per atom; forces: mean per-atom L2 norm; moments and full Cartesian
-polarizability: component MSE after division by atom count. Both electric
+Energy uses L1 per atom. Forces use per-atom vector norms. Electric and spin
+dipoles use molecular vector norms averaged over all structures. Quadrupoles
+and polarizability use component MSE after division by atom count. Both electric
 branches receive half of the corresponding property weight. No consistency
 penalty. All labels and predictions refer to the same ORCA COM frame.
 """
 
 import torch
 from torch import distributed as dist
+
+
+DIPOLES = ("dipole", "spin_dipole")
+
+
+def dipole_error_sum(delta, mask):
+    """Sum weighted molecular norms, excluding missing labels before the norm."""
+    if not torch.equal(mask, mask[:, :1].expand_as(mask)):
+        raise ValueError("A molecular dipole requires one weight shared by xyz")
+    weights = mask[:, 0]
+    active = weights != 0
+    errors = torch.linalg.vector_norm(delta[active].double(), dim=-1)
+    return (weights[active] * errors).sum()
 
 
 class POLAR2Loss(torch.nn.Module):
@@ -35,6 +49,8 @@ class POLAR2Loss(torch.nn.Module):
             (float(self.forces_weight) > 0 and (batch.forces_weight > 0).any())
             or (float(self.MM_forces_weight) > 0 and (batch.MM_forces_weight > 0).any())
         )
+        kwargs["compute_field_dipole"] = float(self.dipole_weight) > 0
+        kwargs["compute_spin_multipoles"] = float(self.spin_dipole_weight) > 0
         kwargs["compute_polar2_response"] = bool(
             float(self.polarizability_weight) > 0
             and (batch.polarizability_weight > 0).any()
@@ -55,7 +71,10 @@ class POLAR2Loss(torch.nn.Module):
                 mask = mask * ref.weight.reshape((-1,) + (1,) * (mask.ndim - 1))
             while mask.ndim < target.ndim:
                 mask = mask.unsqueeze(-1)
-            count = (mask.expand_as(target) != 0).sum().to(target)
+            if name in DIPOLES:
+                count = target.new_tensor(target.shape[0])
+            else:
+                count = (mask.expand_as(target) != 0).sum().to(target)
             if name == 'forces':
                 count = count / 3  # Official L2 loss averages over atoms, not components.
             if ddp and dist.is_available() and dist.is_initialized():
@@ -101,7 +120,10 @@ class POLAR2Loss(torch.nn.Module):
             count = (mask != 0).sum().to(target)
             if name == 'forces':
                 count = count / 3
-            global_count = count.detach().clone()
+            # Missing dipoles contribute zero but still count in the batch mean.
+            global_count = (
+                target.new_tensor(target.shape[0]) if name in DIPOLES else count.detach().clone()
+            )
             distributed = ddp and dist.is_available() and dist.is_initialized()
             if global_counts is not None:
                 global_count = global_counts[name]
@@ -118,6 +140,9 @@ class POLAR2Loss(torch.nn.Module):
                     # Model response e A^2/V -> conventional polarizability A^3.
                     prediction = prediction * 14.3996454784255
                 delta = prediction - target
+                if name in DIPOLES:
+                    total = total + dipole_error_sum(delta, mask) / len(branches)
+                    continue
                 if name not in ("forces", "MM_forces"):
                     delta = delta / n.reshape((-1,) + (1,) * (delta.ndim - 1))
                 # Select BEFORE squaring; missing/NaN labels cannot contaminate loss.
@@ -145,4 +170,4 @@ class POLAR2Loss(torch.nn.Module):
         return sum(self.weighted_components(ref, pred).values())
 
     def __repr__(self):
-        return "POLAR2Loss(E: L1/N; F: mean vector L2 norm; D,Q,spin,alpha: MSE/N^2; dual D/alpha; masks; no consistency)"
+        return "POLAR2Loss(E: L1/N; F: mean vector L2 norm; D,spin D: molecular L2 norm; Q,spin Q,alpha: MSE/N^2; dual D/alpha; masks; no consistency)"

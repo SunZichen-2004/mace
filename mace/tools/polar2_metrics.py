@@ -2,6 +2,8 @@
 from collections import defaultdict
 import torch
 
+from mace.modules.polar2_loss import DIPOLES, dipole_error_sum
+
 SPECS = [
     ('energy', 'energy', 'e', True),
     ('forces', 'forces', 'f', False),
@@ -56,9 +58,12 @@ class Polar2Metrics:
             delta = pred - target.double()
             normalized = delta if name in ('forces', 'MM_forces') else delta / n.reshape((-1,) + (1,) * (delta.ndim - 1))
             d, nd = delta[active], normalized[active]
+            if name in DIPOLES:
+                weighted = dipole_error_sum(delta, mask)
+            else:
+                weighted = (mask[active] * (nd.abs() if absolute else nd.square())).sum()
             values = torch.stack((active.sum(), d.abs().sum(), d.square().sum(),
-                                  nd.abs().sum(), nd.square().sum(),
-                                  (mask[active] * (nd.abs() if absolute else nd.square())).sum()))
+                                  nd.abs().sum(), nd.square().sum(), weighted))
             self.sums[row] += values
 
     def compute(self):
@@ -79,7 +84,8 @@ class Polar2Metrics:
                 aux['mae_' + metric + '_per_atom'] = na / n
                 aux['rmse_' + metric + '_per_atom'] = (ns / n) ** .5
             branches = 2 if name in ('dipole', 'polarizability') else 1
-            parts[name] += float(getattr(self.loss_fn, name + '_weight')) * weighted / n / branches
+            denominator = count.item() if name in DIPOLES else n
+            parts[name] += float(getattr(self.loss_fn, name + '_weight')) * weighted / denominator / branches
         aux.update({'loss_' + k: v for k, v in parts.items()})
         aux['loss'] = sum(parts.values())
         aux['num_configs'] = int(count.item())

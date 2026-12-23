@@ -1248,6 +1248,8 @@ class PolarMACE(ScaleShiftMACE):
         MM_method: str = "direct",
         MM_charge_width: float = 0.0,
         compute_polar2_response: bool = False,
+        compute_field_dipole: bool = False,
+        compute_spin_multipoles: bool = False,
     ) -> Dict[str, Optional[torch.Tensor]]:
         if not GRAPH_LONGRANGE_AVAILABLE:
             raise ImportError(
@@ -1328,7 +1330,7 @@ class PolarMACE(ScaleShiftMACE):
             self, "compute_dipole_from_electric_field", False
         )
         compute_polarizability = getattr(self, "compute_polarizability", False)
-        if compute_polar2_response:
+        if compute_polar2_response or compute_field_dipole:
             compute_dipole_from_electric_field = True
         if compute_polarizability or compute_dipole_from_electric_field:
             external_field = external_field.detach().requires_grad_(True)
@@ -1707,7 +1709,7 @@ class PolarMACE(ScaleShiftMACE):
                 total_dipole, external_field, training)
         spin_dipole: Optional[torch.Tensor] = None
         spin_quadrupole: Optional[torch.Tensor] = None
-        if getattr(self, "compute_spin_multipoles", False):
+        if compute_spin_multipoles or getattr(self, "compute_spin_multipoles", False):
             _, spin_dipole = compute_total_charge_dipole_permuted(
                 spin_density_mul_ir, #[n_atoms, 4]
                 long_range_positions,
