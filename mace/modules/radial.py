@@ -5,6 +5,7 @@
 ###########################################################################################
 
 import logging
+from typing import List
 
 import ase
 import numpy as np
@@ -143,6 +144,35 @@ class PolynomialCutoff(torch.nn.Module):
 
     def __repr__(self):
         return f"{self.__class__.__name__}(p={self.p}, r_max={self.r_max})"
+
+
+@compile_mode("script")
+class AngularCutoff(torch.nn.Module):
+    """One smooth envelope per distinct radius, ordered by edge harmonic degree."""
+
+    def __init__(self, radii: List[float], r_max: float, max_ell: int, p: int):
+        super().__init__()
+        if len(radii) != max_ell + 1 or radii[0] != r_max:
+            raise ValueError("Supply one cutoff per degree starting at r_max")
+        if p < 1 or any(not np.isfinite(r) or r <= 0 for r in radii):
+            raise ValueError("Cutoffs must be finite and positive, and p >= 1")
+        if any(b > a for a, b in zip(radii, radii[1:])):
+            raise ValueError("Angular cutoffs must be non-increasing")
+        if max_ell == 4 and radii[4] >= radii[3]:
+            raise ValueError("Degree 4 requires a shorter cutoff than degree 3")
+        self.p = p
+        self.register_buffer(
+            "radii",
+            torch.tensor(list(dict.fromkeys(radii)), dtype=torch.get_default_dtype()),
+        )
+
+    def forward(self, lengths: torch.Tensor) -> torch.Tensor:
+        # Factor out the triple root to avoid cancellation near each boundary.
+        x = (lengths / self.radii).clamp(max=1.0)
+        poly = torch.zeros_like(x)
+        for k in range(self.p - 1, -1, -1):
+            poly = poly * x + (k + 1) * (k + 2) / 2.0
+        return (1.0 - x).pow(3) * poly
 
 
 @compile_mode("script")
@@ -364,7 +394,7 @@ class RadialMLP(torch.nn.Module):
     given a list of channel sizes, following ESEN / FairChem.
     """
 
-    def __init__(self, channels_list) -> None:
+    def __init__(self, channels_list, activate_last: bool = False) -> None:
         super().__init__()
 
         modules = []
@@ -373,7 +403,7 @@ class RadialMLP(torch.nn.Module):
         for idx, out_channels in enumerate(channels_list[1:], start=1):
             modules.append(torch.nn.Linear(in_channels, out_channels, bias=True))
             in_channels = out_channels
-            if idx < len(channels_list) - 1:
+            if activate_last or idx < len(channels_list) - 1:
                 modules.append(torch.nn.LayerNorm(out_channels))
                 modules.append(torch.nn.SiLU())
 

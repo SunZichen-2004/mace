@@ -327,6 +327,13 @@ def extract_config_mace_model(model: torch.nn.Module) -> Dict[str, Any]:
         "distance_transform": radial_to_transform(model.radial_embedding),
         "heads": heads,
     }
+    if hasattr(model, "angular_cutoff"):
+        if hasattr(model, "scalar_ffns"):
+            config.update(k1_backbone=True, correlation=[3, 3, 2, 2])
+        config["hidden_irreps"] = model.products[0].post_gate.irreps_out
+        config["keep_last_layer_irreps"] = model.products[-1].post_gate.irreps_out.lmax > 0
+        config["angular_cutoffs"] = model.interactions[0].angular_cutoffs
+        config["radial_MLP"] = model.interactions[0].radial_MLP
     if model.__class__.__name__ == "MagneticScaleShiftMACE":
         config["m_max"] = model.m_max.cpu().tolist()
         config["max_m_ell"] = int(model.mag_solid_harmoics.SH.l_max())
@@ -351,6 +358,8 @@ def extract_config_mace_model(model: torch.nn.Module) -> Dict[str, Any]:
         config["gate"] = torch.nn.functional.silu
         config["MLP_irreps"] = model_mlp_irreps
     if model.__class__.__name__ == "PolarMACE":
+        if getattr(model, "mixed_electron_readout", False):
+            config["mixed_electron_readout"] = True
         if hasattr(model, "fukui_source_map") and hasattr(
             model.fukui_source_map, "hidden_irreps"
         ):

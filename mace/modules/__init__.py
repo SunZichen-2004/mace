@@ -19,6 +19,7 @@ from .blocks import (
     NonLinearDipoleReadoutBlock,
     NonLinearLesReadoutBlock,
     NonLinearReadoutBlock,
+    PostACEResidualInteractionBlock,
     RadialEmbeddingBlock,
     RealAgnosticAttResidualInteractionBlock,
     RealAgnosticDensityInteractionBlock,
@@ -70,6 +71,7 @@ from .utils import (
 )
 
 interaction_classes: Dict[str, Type[InteractionBlock]] = {
+    "PostACEResidualInteractionBlock": PostACEResidualInteractionBlock,
     "RealAgnosticResidualInteractionBlock": RealAgnosticResidualInteractionBlock,
     "RealAgnosticAttResidualInteractionBlock": RealAgnosticAttResidualInteractionBlock,
     "RealAgnosticInteractionBlock": RealAgnosticInteractionBlock,

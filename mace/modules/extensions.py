@@ -46,6 +46,7 @@ from mace.modules.utils import (
 )
 from mace.modules.wrapper_ops import (
     CuEquivarianceConfig,
+    Linear,
     OEQConfig,
     TransposeIrrepsLayoutWrapper,
 )
@@ -702,6 +703,8 @@ class PolarMACE(ScaleShiftMACE):
         potential_feature_mode: str = "alpha_beta",
         spin_field_alpha: float = 0.5,
         recompute_field_after_scf: bool = False,
+        k1_backbone: bool = False,
+        mixed_electron_readout: bool = False,
         **kwargs,
     ):
         if not GRAPH_LONGRANGE_AVAILABLE:
@@ -751,6 +754,30 @@ class PolarMACE(ScaleShiftMACE):
 
         # Initialize the MACE backbone (interactions, products, readouts, embeddings)
         super().__init__(**kwargs, keep_last_layer_irreps=True)
+
+        self.mixed_electron_readout = mixed_electron_readout
+        if k1_backbone:
+            from .k1 import DistanceRadial, PairRadial, ScalarSwiGLU
+
+            if not hasattr(self, "angular_cutoff") or len(self.readouts) != 4:
+                raise ValueError("K_1 requires four Post-ACE layers and readouts")
+            polar = o3.Irreps("512x0e + 512x1o")
+            self.polar_projections = torch.nn.ModuleList(
+                Linear(hidden_irreps, polar, cueq_config=cueq_config)
+                for _ in self.interactions
+            )
+            self.scalar_ffns = torch.nn.ModuleList(
+                ScalarSwiGLU() for _ in self.interactions
+            )
+            for layer in self.interactions:
+                del layer.source_embedding, layer.target_embedding
+                del layer.radial, layer.density_fn
+                layer.distance_radial = DistanceRadial(
+                    num_elements, kwargs["num_bessel"], layer.radial_MLP, rank=16
+                )
+                for group in layer.groups:
+                    group.weights = PairRadial(num_elements, group.tp.weight_numel)
+            hidden_irreps = polar
 
         self.kspace_cutoff_factor = float(kspace_cutoff_factor)
         self.num_recursion_steps = int(num_recursion_steps)
@@ -1368,6 +1395,9 @@ class PolarMACE(ScaleShiftMACE):
             dtype=vectors.dtype,
         )
 
+        message_cutoff = cutoff
+        if hasattr(self, "angular_cutoff"):
+            message_cutoff = self.angular_cutoff(lengths)
         for i, (interaction, product, lr_src) in enumerate(
             zip(self.interactions, self.products, self.lr_source_maps)
         ):
@@ -1380,7 +1410,7 @@ class PolarMACE(ScaleShiftMACE):
                 edge_attrs=edge_attrs,
                 edge_feats=edge_feats,
                 edge_index=data["edge_index"],
-                cutoff=cutoff,
+                cutoff=message_cutoff,
                 first_layer=(i == 0),
                 lammps_class=lammps_class,
                 lammps_natoms=lammps_natoms,
@@ -1390,7 +1420,12 @@ class PolarMACE(ScaleShiftMACE):
             node_feats = product(
                 node_feats=node_feats, sc=sc, node_attrs=node_attrs_slice
             )
-            node_feats_list.append(node_feats)
+            if hasattr(self, "scalar_ffns"):
+                node_feats = self.scalar_ffns[i](node_feats)
+                polar_feats = self.polar_projections[i](node_feats)
+            else:
+                polar_feats = node_feats
+            node_feats_list.append(polar_feats)
 
             feat_idx = -1 if len(self.readouts) == 1 else min(i, len(self.readouts) - 1)
             node_es = self.readouts[feat_idx](node_feats, node_heads)[
@@ -1398,7 +1433,7 @@ class PolarMACE(ScaleShiftMACE):
             ]
             node_es_list.append(node_es)
 
-            spin_charge_sources = lr_src(node_feats).squeeze(-2)
+            spin_charge_sources = lr_src(polar_feats).squeeze(-2)
             spin_charge_density = spin_charge_density + spin_charge_sources
 
         node_feats_out = torch.cat(node_feats_list, dim=-1)
@@ -1455,7 +1490,7 @@ class PolarMACE(ScaleShiftMACE):
         spin_charge_density = spin_charge_density.view(
             spin_charge_density.shape[0], 2, -1
         )
-        fukui_input = node_feats
+        fukui_input = node_feats_list[-1]
         fukui_to_mul_ir = getattr(self, "_fukui_to_mul_ir", None)
         if fukui_to_mul_ir is not None:
             fukui_input = fukui_to_mul_ir(fukui_input)
@@ -1579,7 +1614,7 @@ class PolarMACE(ScaleShiftMACE):
 
         local_q_e = self.local_electron_energy(
             node_attrs=data["node_attrs"],
-            node_feats=node_feats,
+            node_feats=features_mixed if getattr(self, "mixed_electron_readout", False) else node_feats_list[-1],
             edge_attrs=edge_attrs[:, : self.from_ell_max_field_update],
             edge_feats=edge_feats,
             edge_index=data["edge_index"],

@@ -36,6 +36,23 @@ def _normalize2mom_cst(fn: Callable) -> float:
     return result
 
 
+class IrrepRMSNorm(torch.nn.Module):
+    """Smooth per-node RMS scale for each irrep, shared over channels and m."""
+
+    def __init__(self, irreps: o3.Irreps):
+        super().__init__()
+        self.widths = [mul * ir.dim for mul, ir in irreps]
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        parts = []
+        for block in x.split(self.widths, dim=-1):
+            y = block if block.dtype == torch.float64 else block.float()
+            # Unit floor preserves zero messages and finite derivatives at cutoff.
+            scale = torch.rsqrt(1.0 + y.square().mean(dim=-1, keepdim=True))
+            parts.append((y * scale).to(x.dtype))
+        return torch.cat(parts, dim=-1)
+
+
 class GatedEquivariantBlock(torch.nn.Module):
     """Graph-break-free gated equivariant nonlinearity.
 

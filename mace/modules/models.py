@@ -12,7 +12,7 @@ from e3nn import o3
 from e3nn.util.jit import compile_mode
 
 from mace.modules.embeddings import GenericJointEmbedding
-from mace.modules.radial import ZBLBasis
+from mace.modules.radial import AngularCutoff, ZBLBasis
 from mace.tools.scatter import scatter_mean, scatter_sum
 from mace.tools.torch_tools import get_change_of_basis, spherical_to_cartesian
 
@@ -27,6 +27,7 @@ from .blocks import (
     NonLinearDipolePolarReadoutBlock,
     NonLinearDipoleReadoutBlock,
     NonLinearReadoutBlock,
+    PostACEResidualInteractionBlock,
     RadialEmbeddingBlock,
     ScaleShiftBlock,
 )
@@ -81,6 +82,7 @@ class MACE(torch.nn.Module):
         lammps_mliap: Optional[bool] = False,
         readout_cls: Optional[Type[NonLinearReadoutBlock]] = NonLinearReadoutBlock,
         keep_last_layer_irreps: bool = False,
+        angular_cutoffs: Optional[List[float]] = None,
     ):
         super().__init__()
         self.register_buffer(
@@ -97,6 +99,29 @@ class MACE(torch.nn.Module):
         self.heads = heads
         if isinstance(correlation, int):
             correlation = [correlation] * num_interactions
+        post_ace = interaction_cls is PostACEResidualInteractionBlock
+        options = {}
+        if post_ace != (interaction_cls_first is PostACEResidualInteractionBlock):
+            raise ValueError("Use PostACEResidualInteractionBlock for all interactions")
+        if post_ace:
+            if not 2 <= max_ell <= 4 or not 2 <= hidden_irreps.lmax <= min(3, max_ell):
+                raise ValueError("Expected hidden L=2 or 3, hidden L <= max_ell <= 4")
+            if use_so3 or any(
+                mul < 1 or ir != o3.Irrep(l, (-1) ** l)
+                for l, (mul, ir) in enumerate(hidden_irreps)
+            ):
+                raise ValueError("Expected natural-parity hidden irreps in degree order")
+            if edge_irreps is not None and not 2 <= edge_irreps.lmax <= min(3, max_ell):
+                raise ValueError("Expected edge input L=2 or 3 within max_ell")
+            if angular_cutoffs is None:
+                angular_cutoffs = [r_max] * (max_ell + 1)
+            self.angular_cutoff = AngularCutoff(
+                angular_cutoffs, r_max, max_ell, num_polynomial_cutoff
+            )
+            options["angular_cutoffs"] = list(angular_cutoffs)
+            apply_cutoff = False
+        elif angular_cutoffs is not None:
+            raise ValueError("Angular cutoffs require PostACEResidualInteractionBlock")
         self.lammps_mliap = lammps_mliap
         self.apply_cutoff = apply_cutoff
         self.edge_irreps = edge_irreps
@@ -182,6 +207,7 @@ class MACE(torch.nn.Module):
             target_irreps=interaction_irreps_first,
             hidden_irreps=hidden_irreps_out,
             edge_irreps=edge_irreps_first,
+            **options,
             avg_num_neighbors=avg_num_neighbors,
             radial_MLP=radial_MLP,
             cueq_config=cueq_config,
@@ -198,6 +224,7 @@ class MACE(torch.nn.Module):
         prod = EquivariantProductBasisBlock(
             node_feats_irreps=node_feats_irreps_out,
             target_irreps=hidden_irreps_out,
+            post_ace=post_ace,
             correlation=correlation[0],
             num_elements=num_elements,
             use_sc=use_sc_first,
@@ -235,6 +262,7 @@ class MACE(torch.nn.Module):
                 hidden_irreps=hidden_irreps_out,
                 avg_num_neighbors=avg_num_neighbors,
                 edge_irreps=edge_irreps,
+                **options,
                 radial_MLP=radial_MLP,
                 cueq_config=cueq_config,
                 oeq_config=oeq_config,
@@ -243,6 +271,7 @@ class MACE(torch.nn.Module):
             prod = EquivariantProductBasisBlock(
                 node_feats_irreps=interaction_irreps,
                 target_irreps=hidden_irreps_out,
+                post_ace=post_ace,
                 correlation=correlation[i + 1],
                 num_elements=num_elements,
                 use_sc=True,
@@ -302,6 +331,9 @@ class MACE(torch.nn.Module):
         positions = ctx.positions
         vectors = ctx.vectors
         lengths = ctx.lengths
+        if hasattr(self, "angular_cutoff"):
+            # Keep the geometry leaf and displacement subtraction in FP64.
+            lengths = lengths.to(self.r_max.dtype)
         cell = ctx.cell
         pbc = ctx.pbc
         node_heads = ctx.node_heads.to(torch.int64)
@@ -313,6 +345,8 @@ class MACE(torch.nn.Module):
         node_e0 = self.atomic_energies_fn(data["node_attrs"])[
             num_atoms_arange, node_heads
         ]
+        if hasattr(self, "angular_cutoff"):
+            node_e0 = safe_double(node_e0)
         e0 = scatter_sum(
             src=node_e0, index=data["batch"], dim=0, dim_size=num_graphs
         ).to(
@@ -320,10 +354,12 @@ class MACE(torch.nn.Module):
         )  # [n_graphs, n_heads]
         # Embeddings
         node_feats = self.node_embedding(data["node_attrs"])
-        edge_attrs = self.spherical_harmonics(vectors)
+        edge_attrs = self.spherical_harmonics(vectors.to(lengths.dtype))
         edge_feats, cutoff = self.radial_embedding(
             lengths, data["node_attrs"], data["edge_index"], self.atomic_numbers
         )
+        if hasattr(self, "angular_cutoff"):
+            cutoff = self.angular_cutoff(lengths)
         if hasattr(self, "pair_repulsion"):
             pair_node_energy = self.pair_repulsion_fn(
                 lengths, data["node_attrs"], data["edge_index"], self.atomic_numbers
@@ -391,6 +427,8 @@ class MACE(torch.nn.Module):
             node_es = readout(node_feats_concat[feat_idx], node_heads)[
                 num_atoms_arange, node_heads
             ]
+            if hasattr(self, "angular_cutoff"):
+                node_es = safe_double(node_es)
             energy = scatter_sum(node_es, data["batch"], dim=0, dim_size=num_graphs)
             energies.append(energy)
             node_energies_list.append(node_es)
@@ -485,6 +523,9 @@ class ScaleShiftMACE(MACE):
         positions = ctx.positions
         vectors = ctx.vectors
         lengths = ctx.lengths
+        if hasattr(self, "angular_cutoff"):
+            # Keep the geometry leaf and displacement subtraction in FP64.
+            lengths = lengths.to(self.r_max.dtype)
         cell = ctx.cell
         pbc = ctx.pbc
         node_heads = ctx.node_heads.to(torch.int64)
@@ -496,6 +537,8 @@ class ScaleShiftMACE(MACE):
         node_e0 = self.atomic_energies_fn(data["node_attrs"])[
             num_atoms_arange, node_heads
         ]
+        if hasattr(self, "angular_cutoff"):
+            node_e0 = safe_double(node_e0)
         e0 = scatter_sum(
             src=node_e0, index=data["batch"], dim=0, dim_size=num_graphs
         ).to(
@@ -504,11 +547,13 @@ class ScaleShiftMACE(MACE):
 
         # Embeddings
         node_feats = self.node_embedding(data["node_attrs"])
-        edge_attrs = self.spherical_harmonics(vectors)
+        edge_attrs = self.spherical_harmonics(vectors.to(lengths.dtype))
         edge_feats, cutoff = self.radial_embedding(
             lengths, data["node_attrs"], data["edge_index"], self.atomic_numbers
         )
 
+        if hasattr(self, "angular_cutoff"):
+            cutoff = self.angular_cutoff(lengths)
         if hasattr(self, "pair_repulsion"):
             pair_node_energy = self.pair_repulsion_fn(
                 lengths, data["node_attrs"], data["edge_index"], self.atomic_numbers
@@ -580,6 +625,8 @@ class ScaleShiftMACE(MACE):
         node_feats_out = torch.cat(node_feats_list, dim=-1)
         node_inter_es = torch.sum(torch.stack(node_es_list, dim=0), dim=0)
         node_inter_es = self.scale_shift(node_inter_es, node_heads)
+        if hasattr(self, "angular_cutoff"):
+            node_inter_es = safe_double(node_inter_es)
         inter_e = scatter_sum(node_inter_es, data["batch"], dim=-1, dim_size=num_graphs)
 
         total_energy = e0 + inter_e

@@ -15,7 +15,7 @@ import torch.nn.functional
 from e3nn import nn, o3
 from e3nn.util.jit import compile_mode
 
-from mace.modules.gate import GatedEquivariantBlock
+from mace.modules.gate import GatedEquivariantBlock, IrrepRMSNorm
 from mace.modules.wrapper_ops import (
     CuEquivarianceConfig,
     FullyConnectedTensorProduct,
@@ -449,6 +449,7 @@ class EquivariantProductBasisBlock(torch.nn.Module):
         use_reduced_cg: Optional[bool] = None,
         cueq_config: Optional[CuEquivarianceConfig] = None,
         oeq_config: Optional[OEQConfig] = None,
+        post_ace: bool = False,
     ) -> None:
         super().__init__()
 
@@ -456,19 +457,41 @@ class EquivariantProductBasisBlock(torch.nn.Module):
         self.use_agnostic_product = use_agnostic_product
         if self.use_agnostic_product:
             num_elements = 1
+        contraction_out = target_irreps
+        if post_ace:
+            # Channelwise ACE contracts a common width. The gate projection
+            # maps each output degree directly to its requested hidden width.
+            width = node_feats_irreps.count("0e")
+            contraction_out = o3.Irreps([(width, ir) for _, ir in o3.Irreps(target_irreps)])
         self.symmetric_contractions = SymmetricContractionWrapper(
             irreps_in=node_feats_irreps,
-            irreps_out=target_irreps,
+            irreps_out=contraction_out,
             correlation=correlation,
             num_elements=num_elements,
             use_reduced_cg=use_reduced_cg,
             cueq_config=cueq_config,
             oeq_config=oeq_config,
         )
-        # Update linear
+        projected = target_irreps
+        if post_ace:
+            target_irreps = o3.Irreps(target_irreps)
+            scalars = o3.Irreps([(m, ir) for m, ir in target_irreps if ir.l == 0])
+            tensors = o3.Irreps([(m, ir) for m, ir in target_irreps if ir.l > 0])
+            gates = o3.Irreps(f"{tensors.num_irreps}x0e") if tensors else o3.Irreps()
+            self.post_gate = GatedEquivariantBlock(
+                scalars,
+                [torch.nn.functional.silu],
+                gates,
+                [torch.sigmoid] if tensors else [],
+                tensors,
+                layout=get_layout(cueq_config),
+            )
+            # The scalar rows of this same projection generate all gate logits.
+            projected = self.post_gate.irreps_in
+            self.gate_norm = IrrepRMSNorm(scalars + gates + tensors)
         self.linear = Linear(
-            target_irreps,
-            target_irreps,
+            contraction_out,
+            projected,
             internal_weights=True,
             shared_weights=True,
             cueq_config=cueq_config,
@@ -508,9 +531,25 @@ class EquivariantProductBasisBlock(torch.nn.Module):
             )
         else:
             node_feats = self.symmetric_contractions(node_feats, node_attrs)
+        update = self.linear(node_feats)
+        if hasattr(self, "post_gate"):
+            if hasattr(self, "tensor_gate"):
+                scalar, logits, v, t = update.split((256,192,384,320), dim=1)
+                if self.post_gate._layout_is_ir_mul:
+                    vector_ms = v.view(-1, 3, 128).square().mean(1)
+                    tensor_ms = t.view(-1, 5, 64).square().mean(1)
+                else:
+                    vector_ms = v.view(-1, 128, 3).square().mean(2)
+                    tensor_ms = t.view(-1, 64, 5).square().mean(2)
+                norms = torch.cat((vector_ms, tensor_ms), dim=1).add(1e-8).sqrt()
+                logits = logits + self.tensor_gate(norms)
+                update = torch.cat((scalar,logits,v,t),dim=1)
+            update = self.post_gate(self.gate_norm(update))
+            if self.use_sc and sc is not None:
+                return (update + sc) * (2.0 ** -0.5)
         if self.use_sc and sc is not None:
-            return self.linear(node_feats) + sc
-        return self.linear(node_feats)
+            return update + sc
+        return update
 
 
 @compile_mode("script")
@@ -1406,6 +1445,197 @@ class RealAgnosticAttResidualInteractionBlock(InteractionBlock):
             self.reshape(message),
             sc,
         )  # [n_nodes, channels, (lmax + 1)**2]
+
+
+@compile_mode("script")
+class AngularMessageBlock(torch.nn.Module):
+    """Contract only edges inside the common support of these harmonics."""
+
+    def __init__(
+        self, first, stop, hidden_dim, edge_irreps, attrs, target, cueq_config
+    ):
+        super().__init__()
+        self.start = first**2
+        self.stop = stop**2
+        self.irreps_out, instructions = tp_out_irreps_with_instructions(
+            edge_irreps, attrs[first:stop], target
+        )
+        self.tp = TensorProduct(
+            edge_irreps,
+            attrs[first:stop],
+            self.irreps_out,
+            instructions=instructions,
+            cueq_config=cueq_config,
+        )
+        self.fused = bool(
+            cueq_config
+            and cueq_config.enabled
+            and cueq_config.conv_fusion
+            and (cueq_config.optimize_all or cueq_config.optimize_channelwise)
+        )
+        self.weights = torch.nn.Linear(hidden_dim, self.tp.weight_numel)
+
+    def prepare(self, attrs, edge_index, envelope, active=None):
+        if active is None:
+            active = torch.nonzero(envelope > 0).flatten()
+        harmonics = attrs[:, self.start : self.stop].index_select(0, active)
+        return self.pack(harmonics, edge_index, envelope, active)
+
+    def pack(self, harmonics, edge_index, envelope, active):
+        edges = edge_index.index_select(1, active)
+        scale = envelope.index_select(0, active).unsqueeze(-1)
+        return active, edges, harmonics * scale
+
+    def forward(self, nodes, attrs, radial, edge_index, envelope, prepared=None, pair=None):
+        if prepared is None:
+            prepared = self.prepare(attrs, edge_index, envelope)
+        active, edges, harmonics = prepared
+        features = radial.index_select(0, active)
+        if pair is None:
+            weights = self.weights(features)
+        else:
+            weights = self.weights(features, pair.index_select(0, active))
+        if self.fused:
+            return self.tp(nodes.contiguous(), harmonics, weights, edges)
+        messages = self.tp(nodes.index_select(0, edges[0]), harmonics, weights)
+        return scatter_sum(messages, edges[1], dim=0, dim_size=nodes.size(0))
+
+
+@compile_mode("script")
+class PostACEResidualInteractionBlock(InteractionBlock):
+    """Narrow channelwise messages with the full gate deferred to the product."""
+
+    def __init__(self, *args, angular_cutoffs: List[float], **kwargs):
+        self.angular_cutoffs = angular_cutoffs
+        super().__init__(*args, **kwargs)
+
+    def _setup(self) -> None:
+        if self.oeq_config is not None and self.oeq_config.enabled:
+            raise ValueError("Post-ACE interactions require e3nn or cuEquivariance")
+        if not self.radial_MLP:
+            raise ValueError("Post-ACE interactions require a radial hidden layer")
+        self.linear_up = Linear(
+            self.node_feats_irreps, self.edge_irreps, cueq_config=self.cueq_config
+        )
+        self.linear_res = Linear(
+            self.edge_irreps, self.target_irreps, cueq_config=self.cueq_config
+        )
+        self.skip_tp = Linear(
+            self.node_feats_irreps, self.hidden_irreps, cueq_config=self.cueq_config
+        )
+        # Species projections are shared across all incident edges and degrees.
+        width = self.radial_MLP[0]
+        self.source_embedding = torch.nn.Linear(
+            self.node_attrs_irreps.dim, width, bias=False
+        )
+        self.target_embedding = torch.nn.Linear(
+            self.node_attrs_irreps.dim, width, bias=False
+        )
+        self.radial = RadialMLP(
+            [self.edge_feats_irreps.dim + 2 * width] + self.radial_MLP,
+            activate_last=True,
+        )
+
+        self.groups = torch.nn.ModuleList()
+        mid = o3.Irreps()
+        first = 0
+        for _, degrees in itertools.groupby(self.angular_cutoffs):
+            stop = first + len(list(degrees))
+            group = AngularMessageBlock(
+                first,
+                stop,
+                self.radial_MLP[-1],
+                self.edge_irreps,
+                self.edge_attrs_irreps,
+                self.target_irreps,
+                self.cueq_config,
+            )
+            self.groups.append(group)
+            mid = mid + group.irreps_out
+            first = stop
+        self.linear_1 = Linear(mid, self.target_irreps, cueq_config=self.cueq_config)
+        self.density_fn = RadialMLP([self.edge_feats_irreps.dim + 2 * width, 64, 1])
+        self.alpha = torch.nn.Parameter(torch.tensor(20.0))
+        self.beta = torch.nn.Parameter(torch.tensor(0.0))
+        self.reshape = reshape_irreps(self.target_irreps, cueq_config=self.cueq_config)
+
+    @staticmethod
+    def normalize_message(message, denominator, residual):
+        return message / denominator + residual
+
+    def radial_features(self, edge_feats, source, target, edge_index):
+        inputs = torch.cat(
+            [edge_feats, source[edge_index[0]], target[edge_index[1]]], dim=-1
+        )
+        return self.radial(inputs), (None if hasattr(self,"degree_density") else self.density_fn(inputs))
+
+    def group_messages(self, x, edge_attrs, radial, edge_index, cutoff, prepared_edges, pair=None):
+        return [
+            group(
+                x,
+                edge_attrs,
+                radial,
+                edge_index,
+                cutoff[:, i],
+                None if prepared_edges is None else prepared_edges[i],
+                pair,
+            )
+            for i, group in enumerate(self.groups)
+        ]
+
+    def forward(
+        self,
+        node_attrs: torch.Tensor,
+        node_feats: torch.Tensor,
+        edge_attrs: torch.Tensor,
+        edge_feats: torch.Tensor,
+        edge_index: torch.Tensor,
+        cutoff: Optional[torch.Tensor] = None,
+        lammps_class: Optional[Any] = None,
+        lammps_natoms: Tuple[int, int] = (0, 0),
+        first_layer: bool = False,
+        prepared_edges: Optional[List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if cutoff is None or cutoff.size(1) != len(self.groups):
+            raise ValueError("Expected one envelope per angular cutoff group")
+        sc = self.skip_tp(node_feats)
+        x = self.linear_up(node_feats)
+        residual = self.linear_res(x)
+        attrs = node_attrs
+        if lammps_class is not None:
+            packed = self.handle_lammps(
+                torch.cat([x, node_attrs], dim=-1), lammps_class, lammps_natoms, first_layer
+            )
+            x, attrs = packed[:, : x.size(1)], packed[:, x.size(1) :]
+        x = x.contiguous()
+        pair = None
+        if hasattr(self, "distance_radial"):
+            radial, pair, logits = self.distance_radial(edge_feats, attrs, edge_index)
+        else:
+            radial, logits = self.radial_features(
+                edge_feats, self.source_embedding(attrs),
+                self.target_embedding(attrs), edge_index,
+            )
+        parts = self.group_messages(
+            x, edge_attrs, radial, edge_index, cutoff, prepared_edges, pair
+        )
+        n = lammps_natoms[0] if lammps_class is not None else None
+        if hasattr(self,"degree_density"):
+            alpha,beta=torch.nn.functional.softplus(self.degree_density).unbind()
+            rho=scatter_sum(cutoff.square(),edge_index[1],dim=0,dim_size=x.size(0))
+            scale=torch.rsqrt(1.e-8+alpha+beta*rho)
+            parts=[part*scale[:,i:i+1] for i,part in enumerate(parts)]
+            denominator=x.new_ones((x.shape[0],1))
+        else:
+            edge_density = torch.tanh(logits.square()) * cutoff[:, :1]
+            density = scatter_sum(edge_density, edge_index[1], dim=0, dim_size=x.size(0))
+            denominator = self.alpha + self.beta * density
+        if n is None and hasattr(self.linear_1,"packed_inputs"):
+            message = self.linear_1(parts)
+        else:
+            message = self.linear_1(self.truncate_ghosts(torch.cat(parts, dim=-1), n))
+        a = self.normalize_message(message, self.truncate_ghosts(denominator,n), self.truncate_ghosts(residual, n))
+        return self.reshape(a), self.truncate_ghosts(sc, n)
 
 
 @compile_mode("script")
