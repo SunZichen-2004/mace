@@ -89,7 +89,9 @@ class DistanceRadial(nn.Module):
         return self.trunk(basis), pair, self.density_head(self.density(basis), pair)
 
 
-def campaign_config(official, christmas, variant, *, sandwich_scale=0.1):
+def campaign_config(
+    official, christmas, variant, *, sandwich_scale=0.1, matched_polar_stability=False
+):
     """Build matched configurations from released architecture metadata."""
     from e3nn import o3
     from .blocks import PostACEResidualInteractionBlock
@@ -98,6 +100,9 @@ def campaign_config(official, christmas, variant, *, sandwich_scale=0.1):
         raise ValueError(variant)
     cfg = dict(official, cueq_config=christmas["cueq_config"])
     if variant == "p1":
+        if matched_polar_stability:
+            cfg["dipole_cap"] = list(christmas["dipole_cap"])
+            cfg["fukui_regularisation"] = christmas["fukui_regularisation"]
         return cfg
     for key in (
         "potential_feature_mode",

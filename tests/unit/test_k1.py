@@ -65,3 +65,22 @@ def test_sandwich_scalar_residual():
 def test_sandwich_scale(scale):
     with pytest.raises(ValueError):
         ScalarSwiGLU(sandwich_scale=scale)
+
+
+def test_matched_p1_stability():
+    from mace.modules.k1 import campaign_config
+
+    official = dict(
+        dipole_cap=None, fukui_regularisation=0.0, potential_feature_mode="alpha_beta"
+    )
+    christmas = dict(
+        dipole_cap=[2.0, 4.0],
+        fukui_regularisation=0.1,
+        potential_feature_mode="charge_spin",
+        cueq_config=None,
+    )
+    baseline = campaign_config(official, christmas, "p1")
+    matched = campaign_config(official, christmas, "p1", matched_polar_stability=True)
+    assert baseline == dict(official, cueq_config=None)
+    assert matched == dict(baseline, dipole_cap=[2.0, 4.0], fukui_regularisation=0.1)
+    assert matched["dipole_cap"] is not christmas["dipole_cap"]
