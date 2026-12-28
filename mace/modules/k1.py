@@ -89,6 +89,16 @@ class DistanceRadial(nn.Module):
         return self.trunk(basis), pair, self.density_head(self.density(basis), pair)
 
 
+K_CORRELATIONS = {
+    "k1": (3, 3, 2, 2),
+    "k2": (3, 3, 2, 2),
+    "k3": (1, 1, 1, 1),
+    "k4-3l": (3, 3, 2),
+    "k4-2l": (3, 3),
+    "k5": (3, 3, 2, 2),
+}
+
+
 def campaign_config(
     official, christmas, variant, *, sandwich_scale=0.1, matched_polar_stability=False
 ):
@@ -96,7 +106,7 @@ def campaign_config(
     from e3nn import o3
     from .blocks import PostACEResidualInteractionBlock
 
-    if variant not in ("p1", "p15", "k1"):
+    if variant not in ("p1", "p15") and variant not in K_CORRELATIONS:
         raise ValueError(variant)
     cfg = dict(official, cueq_config=christmas["cueq_config"])
     if variant == "p1":
@@ -123,17 +133,20 @@ def campaign_config(
         field_readout_config={"type": "OneBodyNoFeildTPMLPFieldReadout"},
         recompute_field_after_scf=False,
     )
-    if variant == "k1":
+    if variant in K_CORRELATIONS:
+        schedule = K_CORRELATIONS[variant]
         cfg.update(
+            k1_scalar_ffn=variant != "k2",
+            k1_factorized_radial=variant != "k5",
             k1_backbone=True,
             k1_sandwich_scale=sandwich_scale,
             hidden_irreps=o3.Irreps("256x0e+128x1o+128x2e"),
             edge_irreps=o3.Irreps("64x0e+64x1o+32x2e"),
             interaction_cls=PostACEResidualInteractionBlock,
             interaction_cls_first=PostACEResidualInteractionBlock,
-            num_interactions=4,
+            num_interactions=len(schedule),
             max_ell=3,
-            correlation=[3, 3, 2, 2],
+            correlation=list(schedule),
             radial_MLP=[64, 64, 64],
             use_edge_irreps_first=True,
             angular_cutoffs=[6.0, 5.0, 4.5, 4.0],

@@ -84,3 +84,28 @@ def test_matched_p1_stability():
     assert baseline == dict(official, cueq_config=None)
     assert matched == dict(baseline, dipole_cap=[2.0, 4.0], fukui_regularisation=0.1)
     assert matched["dipole_cap"] is not christmas["dipole_cap"]
+
+
+@pytest.mark.parametrize(
+    "name,correlations",
+    [
+        ("k1", [3, 3, 2, 2]),
+        ("k2", [3, 3, 2, 2]),
+        ("k3", [1, 1, 1, 1]),
+        ("k4-3l", [3, 3, 2]),
+        ("k4-2l", [3, 3]),
+        ("k5", [3, 3, 2, 2]),
+    ],
+)
+def test_ablation_config(name, correlations):
+    from collections import defaultdict
+    from mace.modules.k1 import campaign_config
+
+    cfg = campaign_config({}, defaultdict(lambda: None), name)
+    assert cfg["correlation"] == correlations
+    assert cfg["num_interactions"] == len(correlations)
+    assert cfg["k1_scalar_ffn"] == (name != "k2")
+    assert cfg["k1_factorized_radial"] == (name != "k5")
+    assert cfg["k1_sandwich_scale"] == 0.1
+    assert cfg["angular_cutoffs"] == [6.0, 5.0, 4.5, 4.0]
+    assert cfg["mixed_electron_readout"]

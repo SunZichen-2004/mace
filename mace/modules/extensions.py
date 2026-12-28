@@ -705,6 +705,8 @@ class PolarMACE(ScaleShiftMACE):
         recompute_field_after_scf: bool = False,
         k1_backbone: bool = False,
         k1_sandwich_scale: float = 0.0,
+        k1_scalar_ffn: bool = True,
+        k1_factorized_radial: bool = True,
         mixed_electron_readout: bool = False,
         **kwargs,
     ):
@@ -760,8 +762,8 @@ class PolarMACE(ScaleShiftMACE):
         if k1_backbone:
             from .k1 import DistanceRadial, PairRadial, ScalarSwiGLU
 
-            if not hasattr(self, "angular_cutoff") or len(self.readouts) != 4:
-                raise ValueError("K_1 requires four Post-ACE layers and readouts")
+            if not hasattr(self, "angular_cutoff") or len(self.readouts) != len(self.interactions):
+                raise ValueError("K models require one readout per Post-ACE layer")
             polar = o3.Irreps("512x0e + 512x1o")
             self.polar_projections = torch.nn.ModuleList(
                 Linear(hidden_irreps, polar, cueq_config=cueq_config)
@@ -769,9 +771,12 @@ class PolarMACE(ScaleShiftMACE):
             )
             self.scalar_ffns = torch.nn.ModuleList(
                 ScalarSwiGLU(sandwich_scale=k1_sandwich_scale)
+                if k1_scalar_ffn else torch.nn.Identity()
                 for _ in self.interactions
             )
             for layer in self.interactions:
+                if not k1_factorized_radial:
+                    continue
                 del layer.source_embedding, layer.target_embedding
                 del layer.radial, layer.density_fn
                 layer.distance_radial = DistanceRadial(
