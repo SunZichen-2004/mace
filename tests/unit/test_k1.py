@@ -41,3 +41,27 @@ def test_scalar_residual():
     torch.nn.init.normal_(ffn.down.weight)
     assert not torch.equal(ffn(x)[:, :256], x[:, :256])
     assert torch.equal(ffn(x)[:, 256:], x[:, 256:])
+
+
+def test_sandwich_scalar_residual():
+    torch.manual_seed(42)
+    ffn = ScalarSwiGLU(4, 8, sandwich_scale=0.1).double()
+    old = ScalarSwiGLU(4, 8).double()
+    x = torch.randn(3, 9, dtype=torch.double, requires_grad=True)
+    torch.testing.assert_close(ffn(x), x)
+    torch.nn.init.normal_(ffn.down.weight, std=5.0)
+    old.load_state_dict(ffn.state_dict(), strict=True)
+    delta = old(x)[:, :4] - x[:, :4]
+    expected = delta * torch.rsqrt(delta.square().mean(1, keepdim=True) + 1e-6)
+    y = ffn(x)
+    torch.testing.assert_close(y[:, :4], x[:, :4] + 0.1 * expected)
+    assert torch.equal(y[:, 4:], x[:, 4:])
+    assert torch.autograd.gradgradcheck(ffn, x)
+    zero = torch.zeros(3, 4, dtype=torch.double, requires_grad=True)
+    assert torch.autograd.gradgradcheck(ffn.residual, zero)
+
+
+@pytest.mark.parametrize("scale", [-1.0, float("inf"), float("nan")])
+def test_sandwich_scale(scale):
+    with pytest.raises(ValueError):
+        ScalarSwiGLU(sandwich_scale=scale)

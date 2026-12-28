@@ -704,6 +704,7 @@ class PolarMACE(ScaleShiftMACE):
         spin_field_alpha: float = 0.5,
         recompute_field_after_scf: bool = False,
         k1_backbone: bool = False,
+        k1_sandwich_scale: float = 0.0,
         mixed_electron_readout: bool = False,
         **kwargs,
     ):
@@ -767,7 +768,8 @@ class PolarMACE(ScaleShiftMACE):
                 for _ in self.interactions
             )
             self.scalar_ffns = torch.nn.ModuleList(
-                ScalarSwiGLU() for _ in self.interactions
+                ScalarSwiGLU(sandwich_scale=k1_sandwich_scale)
+                for _ in self.interactions
             )
             for layer in self.interactions:
                 del layer.source_embedding, layer.target_embedding

@@ -8,18 +8,28 @@ from .radial import RadialMLP
 
 
 class ScalarSwiGLU(nn.Module):
-    def __init__(self, width=256, hidden=1024):
+    def __init__(self, width=256, hidden=1024, sandwich_scale=0.0):
         super().__init__()
         self.width = width
+        if not 0.0 <= sandwich_scale < float("inf"):
+            raise ValueError("sandwich_scale must be finite and nonnegative")
+        self.sandwich_scale = sandwich_scale
         self.norm = nn.RMSNorm(width, eps=1e-6)
         self.up_gate = nn.Linear(width, 2 * hidden, bias=False)
         self.down = nn.Linear(hidden, width, bias=False)
         nn.init.zeros_(self.down.weight)
 
+    def residual(self, delta):
+        scale = getattr(self, "sandwich_scale", 0.0)
+        if scale == 0.0:
+            return delta
+        return scale * F.rms_norm(delta, (self.width,), eps=self.norm.eps)
+
     def forward(self, h):
         s, tensors = h[:, : self.width], h[:, self.width :]
         up, gate = self.up_gate(self.norm(s)).chunk(2, dim=-1)
-        return torch.cat((s + self.down(up * F.silu(gate)), tensors), dim=-1)
+        delta = self.down(up * F.silu(gate))
+        return torch.cat((s + self.residual(delta), tensors), dim=-1)
 
 
 class PairRadial(nn.Module):
@@ -79,7 +89,7 @@ class DistanceRadial(nn.Module):
         return self.trunk(basis), pair, self.density_head(self.density(basis), pair)
 
 
-def campaign_config(official, christmas, variant):
+def campaign_config(official, christmas, variant, *, sandwich_scale=0.1):
     """Build matched configurations from released architecture metadata."""
     from e3nn import o3
     from .blocks import PostACEResidualInteractionBlock
@@ -111,6 +121,7 @@ def campaign_config(official, christmas, variant):
     if variant == "k1":
         cfg.update(
             k1_backbone=True,
+            k1_sandwich_scale=sandwich_scale,
             hidden_irreps=o3.Irreps("256x0e+128x1o+128x2e"),
             edge_irreps=o3.Irreps("64x0e+64x1o+32x2e"),
             interaction_cls=PostACEResidualInteractionBlock,
