@@ -709,6 +709,7 @@ class PolarMACE(ScaleShiftMACE):
         k1_factorized_radial: bool = True,
         mixed_electron_readout: bool = False,
         k1_polar_width: int = 512,
+        nlh_repulsion: bool = False,
         **kwargs,
     ):
         if not GRAPH_LONGRANGE_AVAILABLE:
@@ -758,6 +759,13 @@ class PolarMACE(ScaleShiftMACE):
 
         # Initialize the MACE backbone (interactions, products, readouts, embeddings)
         super().__init__(**kwargs, keep_last_layer_irreps=True)
+
+        if nlh_repulsion:
+            from .nlh import NLHBasis
+
+            if hasattr(self, "pair_repulsion"):
+                raise ValueError("NLH and ZBL cannot be combined")
+            self.nlh = NLHBasis(self.atomic_numbers, self.r_max)
 
         self.mixed_electron_readout = mixed_electron_readout
         if k1_backbone:
@@ -1449,6 +1457,9 @@ class PolarMACE(ScaleShiftMACE):
         node_feats_out = torch.cat(node_feats_list, dim=-1)
         node_inter_es = torch.sum(torch.stack(node_es_list, dim=0), dim=0)
         node_inter_es = self.scale_shift(node_inter_es, node_heads)
+        if hasattr(self, "nlh"):
+            correction = self.nlh(ctx.lengths, data["node_attrs"], data["edge_index"])
+            node_inter_es = node_inter_es.double() + correction[:len(node_inter_es)]
         inter_e = scatter_sum(node_inter_es, data["batch"], dim=-1, dim_size=num_graphs)
 
         # Only the compatibility mode inspects tensor PBCs for dispatch.
