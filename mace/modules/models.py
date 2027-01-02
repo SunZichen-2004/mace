@@ -83,6 +83,7 @@ class MACE(torch.nn.Module):
         readout_cls: Optional[Type[NonLinearReadoutBlock]] = NonLinearReadoutBlock,
         keep_last_layer_irreps: bool = False,
         angular_cutoffs: Optional[List[float]] = None,
+        separate_angular_degrees: bool = False,
     ):
         super().__init__()
         self.register_buffer(
@@ -116,8 +117,11 @@ class MACE(torch.nn.Module):
             if angular_cutoffs is None:
                 angular_cutoffs = [r_max] * (max_ell + 1)
             self.angular_cutoff = AngularCutoff(
-                angular_cutoffs, r_max, max_ell, num_polynomial_cutoff
+                angular_cutoffs, r_max, max_ell, num_polynomial_cutoff,
+                separate_degrees=separate_angular_degrees,
             )
+            if separate_angular_degrees:
+                options["separate_degrees"] = True
             options["angular_cutoffs"] = list(angular_cutoffs)
             apply_cutoff = False
         elif angular_cutoffs is not None:

@@ -148,9 +148,9 @@ class PolynomialCutoff(torch.nn.Module):
 
 @compile_mode("script")
 class AngularCutoff(torch.nn.Module):
-    """One smooth envelope per distinct radius, ordered by edge harmonic degree."""
+    """Smooth envelopes ordered by harmonic degree. Equal radii may share a group."""
 
-    def __init__(self, radii: List[float], r_max: float, max_ell: int, p: int):
+    def __init__(self, radii: List[float], r_max: float, max_ell: int, p: int, *, separate_degrees: bool = False):
         super().__init__()
         if len(radii) != max_ell + 1 or radii[0] != r_max:
             raise ValueError("Supply one cutoff per degree starting at r_max")
@@ -163,7 +163,7 @@ class AngularCutoff(torch.nn.Module):
         self.p = p
         self.register_buffer(
             "radii",
-            torch.tensor(list(dict.fromkeys(radii)), dtype=torch.get_default_dtype()),
+            torch.tensor(radii if separate_degrees else list(dict.fromkeys(radii)), dtype=torch.get_default_dtype()),
         )
 
     def forward(self, lengths: torch.Tensor) -> torch.Tensor:

@@ -781,7 +781,7 @@ class PolarMACE(ScaleShiftMACE):
                 for _ in self.interactions
             )
             self.scalar_ffns = torch.nn.ModuleList(
-                ScalarSwiGLU(sandwich_scale=k1_sandwich_scale)
+                ScalarSwiGLU(width=hidden_irreps[0].mul, sandwich_scale=k1_sandwich_scale)
                 if k1_scalar_ffn else torch.nn.Identity()
                 for _ in self.interactions
             )

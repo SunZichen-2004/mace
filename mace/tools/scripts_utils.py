@@ -333,6 +333,10 @@ def extract_config_mace_model(model: torch.nn.Module) -> Dict[str, Any]:
         config["hidden_irreps"] = model.products[0].post_gate.irreps_out
         config["keep_last_layer_irreps"] = model.products[-1].post_gate.irreps_out.lmax > 0
         config["angular_cutoffs"] = model.interactions[0].angular_cutoffs
+        if getattr(model.interactions[0], "separate_degrees", False):
+            config["separate_angular_degrees"] = True
+        if hasattr(model, "nlh"):
+            config["nlh_repulsion"] = True
         config["radial_MLP"] = model.interactions[0].radial_MLP
     if model.__class__.__name__ == "MagneticScaleShiftMACE":
         config["m_max"] = model.m_max.cpu().tolist()

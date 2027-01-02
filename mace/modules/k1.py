@@ -101,6 +101,8 @@ K_CORRELATIONS = {
     "b8-c3": (3,) * 8,
     "b8": (3, 3, 2, 2, 2, 2, 2, 2),
     "b4": (3, 3, 2, 2),
+    "c0": (3, 3, 2, 2),
+    "c1": (3, 3, 2, 2),
     "b6": (3, 3, 2, 2, 2, 2),
 }
 
@@ -158,11 +160,20 @@ def campaign_config(
             angular_cutoffs=[6.0, 5.0, 4.5, 4.0],
             apply_cutoff=False,
         )
-        if variant.startswith("b"):
+        if variant.startswith(("b", "c")):
             cfg.update(
                 k1_factorized_radial=False,
                 k1_polar_width=128,
                 num_bessel=16,
                 radial_MLP=[128, 128, 128],
             )
+        if variant in ("c0", "c1"):
+            cfg.update(
+                hidden_irreps=o3.Irreps("512x0e+256x1o+128x2e"),
+                edge_irreps=o3.Irreps("64x0e+64x1o+64x2e"),
+                separate_angular_degrees=True,
+                nlh_repulsion=True,
+            )
+            if variant == "c1":
+                cfg["angular_cutoffs"] = [6.0] * 4
     return cfg

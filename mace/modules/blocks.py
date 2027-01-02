@@ -1505,7 +1505,8 @@ class AngularMessageBlock(torch.nn.Module):
 class PostACEResidualInteractionBlock(InteractionBlock):
     """Narrow channelwise messages with the full gate deferred to the product."""
 
-    def __init__(self, *args, angular_cutoffs: List[float], **kwargs):
+    def __init__(self, *args, angular_cutoffs: List[float], separate_degrees=False, **kwargs):
+        self.separate_degrees = separate_degrees
         self.angular_cutoffs = angular_cutoffs
         super().__init__(*args, **kwargs)
 
@@ -1539,7 +1540,8 @@ class PostACEResidualInteractionBlock(InteractionBlock):
         self.groups = torch.nn.ModuleList()
         mid = o3.Irreps()
         first = 0
-        for _, degrees in itertools.groupby(self.angular_cutoffs):
+        keys = range(len(self.angular_cutoffs)) if self.separate_degrees else self.angular_cutoffs
+        for _, degrees in itertools.groupby(keys):
             stop = first + len(list(degrees))
             group = AngularMessageBlock(
                 first,

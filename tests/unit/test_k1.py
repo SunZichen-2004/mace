@@ -141,3 +141,22 @@ def test_b8_correlation():
     assert campaign_config({}, christmas, "b8") == dict(
         c3, correlation=[3, 3, 2, 2, 2, 2, 2, 2]
     )
+
+
+@pytest.mark.parametrize("name", ["c0", "c1"])
+def test_c_config(name):
+    from collections import defaultdict
+    from e3nn import o3
+    from mace.modules.k1 import campaign_config
+
+    source = defaultdict(lambda: None)
+    b4 = campaign_config({}, source, "b4")
+    cfg = campaign_config({}, source, name)
+    assert cfg == dict(
+        b4,
+        hidden_irreps=o3.Irreps("512x0e+256x1o+128x2e"),
+        edge_irreps=o3.Irreps("64x0e+64x1o+64x2e"),
+        angular_cutoffs=[6.0] * 4 if name == "c1" else b4["angular_cutoffs"],
+        separate_angular_degrees=True,
+        nlh_repulsion=True,
+    )

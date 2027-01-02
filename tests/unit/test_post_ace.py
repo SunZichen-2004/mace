@@ -50,7 +50,8 @@ def test_degree_four_prunes_before_tp():
 
 
 @pytest.mark.parametrize("keep_last", [False, True])
-def test_gate_force_and_equivariance(keep_last):
+@pytest.mark.parametrize("separate", [False, True])
+def test_gate_force_and_equivariance(keep_last, separate):
     with default_dtype("float64"):
         torch.manual_seed(4)
         cls = modules.PostACEResidualInteractionBlock
@@ -73,6 +74,7 @@ def test_gate_force_and_equivariance(keep_last):
             gate=torch.nn.functional.silu,
             radial_MLP=[8],
             angular_cutoffs=[4.0, 4.0, 1.3],
+            separate_angular_degrees=separate,
             atomic_inter_scale=1.0,
             atomic_inter_shift=0.0,
             use_agnostic_product=True,
@@ -81,6 +83,7 @@ def test_gate_force_and_equivariance(keep_last):
             keep_last_layer_irreps=keep_last,
         )
         config = extract_config_mace_model(model)
+        assert len(model.interactions[0].groups) == (3 if separate else 2)
         assert config["angular_cutoffs"] == [4.0, 4.0, 1.3]
         assert config["keep_last_layer_irreps"] == keep_last
         modules.ScaleShiftMACE(**config).load_state_dict(model.state_dict())
