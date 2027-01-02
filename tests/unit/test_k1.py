@@ -109,3 +109,24 @@ def test_ablation_config(name, correlations):
     assert cfg["k1_sandwich_scale"] == 0.1
     assert cfg["angular_cutoffs"] == [6.0, 5.0, 4.5, 4.0]
     assert cfg["mixed_electron_readout"]
+
+
+@pytest.mark.parametrize("depth", [4, 6, 8])
+def test_b_c3_config(depth):
+    from collections import defaultdict
+    from mace.modules.k1 import campaign_config
+
+    official = {"num_bessel": 8}
+    christmas = defaultdict(lambda: None)
+    k5 = campaign_config(official, christmas, "k5")
+    cfg = campaign_config(official, christmas, f"b{depth}-c3")
+    assert cfg == dict(
+        k5,
+        num_interactions=depth,
+        correlation=[3] * depth,
+        k1_polar_width=128,
+        num_bessel=16,
+        radial_MLP=[128] * 3,
+    )
+    assert k5["num_bessel"] == 8
+    assert "k1_polar_width" not in k5

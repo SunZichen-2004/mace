@@ -96,6 +96,9 @@ K_CORRELATIONS = {
     "k4-3l": (3, 3, 2),
     "k4-2l": (3, 3),
     "k5": (3, 3, 2, 2),
+    "b4-c3": (3,) * 4,
+    "b6-c3": (3,) * 6,
+    "b8-c3": (3,) * 8,
 }
 
 
@@ -152,4 +155,11 @@ def campaign_config(
             angular_cutoffs=[6.0, 5.0, 4.5, 4.0],
             apply_cutoff=False,
         )
+        if variant.startswith("b"):
+            cfg.update(
+                k1_factorized_radial=False,
+                k1_polar_width=128,
+                num_bessel=16,
+                radial_MLP=[128, 128, 128],
+            )
     return cfg

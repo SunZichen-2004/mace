@@ -708,6 +708,7 @@ class PolarMACE(ScaleShiftMACE):
         k1_scalar_ffn: bool = True,
         k1_factorized_radial: bool = True,
         mixed_electron_readout: bool = False,
+        k1_polar_width: int = 512,
         **kwargs,
     ):
         if not GRAPH_LONGRANGE_AVAILABLE:
@@ -764,7 +765,9 @@ class PolarMACE(ScaleShiftMACE):
 
             if not hasattr(self, "angular_cutoff") or len(self.readouts) != len(self.interactions):
                 raise ValueError("K models require one readout per Post-ACE layer")
-            polar = o3.Irreps("512x0e + 512x1o")
+            if k1_polar_width < 1:
+                raise ValueError("POLAR width must be positive")
+            polar = o3.Irreps(f"{k1_polar_width}x0e + {k1_polar_width}x1o")
             self.polar_projections = torch.nn.ModuleList(
                 Linear(hidden_irreps, polar, cueq_config=cueq_config)
                 for _ in self.interactions
