@@ -130,3 +130,14 @@ def test_b_c3_config(depth):
     )
     assert k5["num_bessel"] == 8
     assert "k1_polar_width" not in k5
+
+
+def test_b8_correlation():
+    from collections import defaultdict
+    from mace.modules.k1 import campaign_config
+
+    christmas = defaultdict(lambda: None)
+    c3 = campaign_config({}, christmas, "b8-c3")
+    assert campaign_config({}, christmas, "b8") == dict(
+        c3, correlation=[3, 3, 2, 2, 2, 2, 2, 2]
+    )
